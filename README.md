@@ -1,3 +1,17 @@
+> [!NOTE]
+> **This is an unofficial fork of [librepods-org/librepods](https://github.com/librepods-org/librepods).**
+> All credit for LibrePods goes to Kavish Devar and the original contributors. For the official app, releases and support, go to the original project.
+>
+> This fork only changes the Linux app in [`linux-rust`](/linux-rust), on the `efficiency` branch (started December 2026):
+> - Media players are watched through D-Bus signals instead of being polled twice a second, and each connection's tasks end when it closes. Before, every reconnect left another polling loop running.
+> - It waits for the AirPods to answer before asking for battery and ear detection updates, and asks again if no battery reading arrives.
+> - Waiting for the sound server no longer keeps a CPU core busy.
+> - Two possible deadlocks in the audio takeover code are fixed.
+> - Battery readings are cleared from the tray after a disconnect.
+> - Encryption keys and serial numbers are no longer written to the normal log.
+>
+> Build it with `cargo build --release` in `linux-rust` (on Debian: `sudo apt install pkg-config libdbus-1-dev libpulse-dev`). It is licensed under the same terms as the original, see [LICENSE](/LICENSE).
+
 ![LibrePods Banner](/imgs/banner.png)
 
 [![XDA Thread](https://img.shields.io/badge/XDA_Forums-Thread-orange)](https://xdaforums.com/t/app-root-for-now-airpodslikenormal-unlock-apple-exclusive-airpods-features-on-android.4707585/)
