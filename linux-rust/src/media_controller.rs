@@ -120,7 +120,10 @@ impl MediaController {
         info!("Starting playback listener");
         let mut playback = playback_watch();
         // Media that was already playing is the baseline, not a new start.
-        let mut was_playing = *playback.borrow_and_update();
+        let mut was_playing = match playback.wait_for(|p| p.is_some()).await {
+            Ok(p) => *p == Some(true),
+            Err(_) => return,
+        };
         self.state.lock().await.is_playing = was_playing;
 
         loop {
@@ -128,7 +131,7 @@ impl MediaController {
                 _ = aacp_manager.closed() => break,
                 changed = playback.changed() => if changed.is_err() { break },
             }
-            let is_playing = *playback.borrow_and_update();
+            let is_playing = *playback.borrow_and_update() == Some(true);
             let local_mac = {
                 let mut state = self.state.lock().await;
                 state.is_playing = is_playing;
@@ -306,10 +309,27 @@ impl MediaController {
             return;
         }
 
-        let Some(mut card) = wait_for_card(&mac).await else {
+        let already_there = find_card(&mac).await;
+        let is_new = already_there.is_none();
+        let card = match already_there {
+            Some(card) => Some(card),
+            None => wait_for_card(&mac).await,
+        };
+        let Some(mut card) = card else {
             warn!("No audio card for {}, cannot activate A2DP profile", mac);
             return;
         };
+        if is_new {
+            // The session manager is about to pick a profile for a new card. Setting one at
+            // the same moment restarts the stream and delays sound by seconds.
+            for _ in 0..10 {
+                if card.active_profile.as_deref().is_some_and(|p| p != "off") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                card = find_card(&mac).await.unwrap_or(card);
+            }
+        }
         if preferred_a2dp_profile(&card.profiles).is_none() {
             warn!("A2DP profile not available, attempting to restart WirePlumber");
             if !self.restart_wire_plumber().await {
@@ -749,13 +769,13 @@ impl MediaController {
 
 // --- Playback watching ---
 
-/// Whether any media player is playing. One thread serves the whole app; it sleeps
+/// Whether any media player is playing, or None until first checked. One thread serves the whole app; it sleeps
 /// until D-Bus reports a change instead of polling.
-fn playback_watch() -> watch::Receiver<bool> {
-    static PLAYBACK: OnceLock<watch::Receiver<bool>> = OnceLock::new();
+fn playback_watch() -> watch::Receiver<Option<bool>> {
+    static PLAYBACK: OnceLock<watch::Receiver<Option<bool>>> = OnceLock::new();
     PLAYBACK
         .get_or_init(|| {
-            let (tx, rx) = watch::channel(false);
+            let (tx, rx) = watch::channel(None);
             std::thread::spawn(move || {
                 loop {
                     if let Err(e) = watch_playback(&tx) {
@@ -769,7 +789,7 @@ fn playback_watch() -> watch::Receiver<bool> {
         .clone()
 }
 
-fn watch_playback(tx: &watch::Sender<bool>) -> Result<(), dbus::Error> {
+fn watch_playback(tx: &watch::Sender<Option<bool>>) -> Result<(), dbus::Error> {
     let conn = Connection::new_session()?;
     let changed = Arc::new(AtomicBool::new(true)); // read the state once at the start
 
@@ -797,7 +817,7 @@ fn watch_playback(tx: &watch::Sender<bool>) -> Result<(), dbus::Error> {
     loop {
         // Signals can also arrive while the players are being asked.
         while changed.swap(false, Ordering::Relaxed) {
-            let playing = MediaController::check_if_playing(&conn);
+            let playing = Some(MediaController::check_if_playing(&conn));
             tx.send_if_modified(|p| std::mem::replace(p, playing) != playing);
         }
         conn.process(Duration::from_secs(3600))?;
@@ -1068,7 +1088,7 @@ mod tests {
         let rx = playback_watch();
         let until = |want: bool| {
             for _ in 0..100 {
-                if *rx.borrow() == want {
+                if *rx.borrow() == Some(want) {
                     return true;
                 }
                 std::thread::sleep(Duration::from_millis(20));
