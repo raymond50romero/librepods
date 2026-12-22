@@ -11,7 +11,7 @@ use serde_json;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep};
 
@@ -360,6 +360,8 @@ impl AACPManagerState {
 #[derive(Clone)]
 pub struct AACPManager {
     pub state: Arc<Mutex<AACPManagerState>>,
+    closed: Arc<watch::Sender<bool>>,
+    replied: Arc<watch::Sender<bool>>,
     tasks: Arc<Mutex<JoinSet<()>>>,
 }
 
@@ -367,11 +369,46 @@ impl AACPManager {
     pub fn new() -> Self {
         AACPManager {
             state: Arc::new(Mutex::new(AACPManagerState::new())),
+            closed: Arc::new(watch::channel(false).0),
+            replied: Arc::new(watch::channel(false).0),
             tasks: Arc::new(Mutex::new(JoinSet::new())),
         }
     }
 
+    /// Resolves once the connection has ended, or could not be made.
+    pub async fn closed(&self) {
+        let _ = self.closed.subscribe().wait_for(|closed| *closed).await;
+    }
+
+    /// Waits until the device has sent its first packet. False if it stays silent.
+    pub async fn wait_for_reply(&self, limit: Duration) -> bool {
+        let mut replied = self.replied.subscribe();
+        tokio::select! {
+            _ = self.closed() => false,
+            r = tokio::time::timeout(limit, replied.wait_for(|r| *r)) => r.is_ok(),
+        }
+    }
+
+    /// Drops every channel, so that all tasks serving this connection end.
+    async fn close(&self) {
+        let mut state = self.state.lock().await;
+        state.owns = false;
+        state.connected_devices.clear();
+        state.control_command_status_list.clear();
+        state.control_command_subscribers.clear();
+        state.sender = None;
+        state.event_tx = None;
+        drop(state);
+        self.closed.send_replace(true);
+    }
+
     pub async fn connect(&mut self, addr: Address) {
+        if !self.open(addr).await {
+            self.close().await;
+        }
+    }
+
+    async fn open(&mut self, addr: Address) -> bool {
         info!("AACPManager connecting to {} on PSM {:#06X}...", addr, PSM);
         let target_sa = SocketAddr::new(addr, AddressType::BrEdr, PSM);
 
@@ -384,7 +421,7 @@ impl AACPManager {
             Ok(s) => s,
             Err(e) => {
                 error!("Failed to create L2CAP socket: {}", e);
-                return;
+                return false;
             }
         };
 
@@ -393,11 +430,11 @@ impl AACPManager {
                 Ok(Ok(s)) => Arc::new(s),
                 Ok(Err(e)) => {
                     error!("L2CAP connect failed: {}", e);
-                    return;
+                    return false;
                 }
                 Err(_) => {
                     error!("L2CAP connect timed out");
-                    return;
+                    return false;
                 }
             };
 
@@ -411,14 +448,14 @@ impl AACPManager {
                     if e.raw_os_error() == Some(107) {
                         // ENOTCONN
                         error!("Peer has disconnected during connection setup.");
-                        return;
+                        return false;
                     }
                     error!("Error getting peer address: {}", e);
                 }
             }
             if start.elapsed() >= CONNECT_TIMEOUT {
                 error!("Timed out waiting for L2CAP connection to be fully established.");
-                return;
+                return false;
             }
             sleep(POLL_INTERVAL).await;
         }
@@ -436,6 +473,7 @@ impl AACPManager {
         let mut tasks = self.tasks.lock().await;
         tasks.spawn(recv_thread(manager_clone, seq_packet.clone()));
         tasks.spawn(send_thread(rx, seq_packet));
+        true
     }
 
     async fn send_packet(&self, data: &[u8]) -> Result<()> {
@@ -730,7 +768,11 @@ impl AACPManager {
                 if let Err(e) = tokio::fs::write(&get_devices_path(), json).await {
                     error!("Failed to save devices: {}", e);
                 }
-                info!("Received Information: {:?}", info);
+                // Serial numbers stay out of the log.
+                info!(
+                    "Received Information: {} ({}), firmware {}",
+                    info.name, info.model_number, info.version3
+                );
             }
 
             opcodes::PROXIMITY_KEYS_RSP => {
@@ -768,10 +810,8 @@ impl AACPManager {
                     offset += key_length;
                 }
                 info!(
-                    "Received Proximity Keys Response: {:?}",
-                    keys.iter()
-                        .map(|(kt, kd)| (kt, hex::encode(kd)))
-                        .collect::<Vec<_>>()
+                    "Received proximity keys of types {:?}",
+                    keys.iter().map(|(kt, _)| kt).collect::<Vec<_>>()
                 );
                 let mut state = self.state.lock().await;
                 for (key_type, key_data) in &keys {
@@ -1213,23 +1253,19 @@ async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
             Ok(n) => {
                 let data = &buf[..n];
                 debug!("Received {} bytes: {}", n, hex::encode(data));
+                manager.replied.send_if_modified(|r| !std::mem::replace(r, true));
                 manager.receive_packet(data).await;
             }
             Err(e) => {
                 debug!("Read error: {}", e);
                 info!(
-                    "We have probably disconnected, clearing state variables (owns=false, connected_devices=empty, control_command_status_list=empty)."
+                    "We have probably disconnected, clearing the connection state."
                 );
-                let mut state = manager.state.lock().await;
-                state.owns = false;
-                state.connected_devices.clear();
-                state.control_command_status_list.clear();
                 break;
             }
         }
     }
-    let mut state = manager.state.lock().await;
-    state.sender = None;
+    manager.close().await;
 }
 
 async fn send_thread(mut rx: mpsc::Receiver<Vec<u8>>, sp: Arc<SeqPacket>) {

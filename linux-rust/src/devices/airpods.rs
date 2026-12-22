@@ -20,6 +20,19 @@ pub struct AirPodsDevice {
     // pub command_tx: Option<tokio::sync::mpsc::UnboundedSender<(ControlCommandIdentifiers, Vec<u8>)>>,
 }
 
+/// Turns on battery, ear detection and other notifications.
+async fn request_updates(aacp_manager: &AACPManager) {
+    info!("Setting feature flags");
+    if let Err(e) = aacp_manager.send_set_feature_flags_packet().await {
+        error!("Failed to set feature flags: {}", e);
+    }
+    sleep(Duration::from_millis(300)).await;
+    info!("Requesting notifications");
+    if let Err(e) = aacp_manager.send_notification_request().await {
+        error!("Failed to request notifications: {}", e);
+    }
+}
+
 impl AirPodsDevice {
     pub async fn new(
         mac_address: Address,
@@ -28,6 +41,9 @@ impl AirPodsDevice {
     ) -> Self {
         info!("Creating new AirPodsDevice for {}", mac_address);
         let mut aacp_manager = AACPManager::new();
+        // Listen before asking for anything, or the first replies are lost.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        aacp_manager.set_event_channel(tx).await;
         aacp_manager.connect(mac_address).await;
 
         // let mut att_manager = ATTManager::new();
@@ -36,15 +52,8 @@ impl AirPodsDevice {
         if let Some(handle) = &tray_handle {
             handle
                 .update(|tray: &mut MyTray| {
+                    tray.clear_device();
                     tray.connected = true;
-                    tray.battery_headphone = None;
-                    tray.battery_headphone_status = None;
-                    tray.battery_l = None;
-                    tray.battery_l_status = None;
-                    tray.battery_r = None;
-                    tray.battery_r_status = None;
-                    tray.battery_c = None;
-                    tray.battery_c_status = None;
                 })
                 .await;
         }
@@ -54,19 +63,30 @@ impl AirPodsDevice {
             error!("Failed to send handshake to AirPods device: {}", e);
         }
 
-        sleep(Duration::from_millis(300)).await;
-
-        info!("Setting feature flags");
-        if let Err(e) = aacp_manager.send_set_feature_flags_packet().await {
-            error!("Failed to set feature flags: {}", e);
+        // Right after connecting, AirPods need a second or so to answer. Requests sent
+        // before that are ignored, and battery and ear detection then never arrive.
+        if !aacp_manager.wait_for_reply(Duration::from_secs(4)).await {
+            info!("No answer to the handshake yet, continuing anyway");
         }
+        request_updates(&aacp_manager).await;
 
-        sleep(Duration::from_millis(300)).await;
-
-        info!("Requesting notifications");
-        if let Err(e) = aacp_manager.send_notification_request().await {
-            error!("Failed to request notifications: {}", e);
-        }
+        let manager = aacp_manager.clone();
+        tokio::spawn(async move {
+            for attempt in 1..=5 {
+                tokio::select! {
+                    _ = manager.closed() => return,
+                    _ = sleep(Duration::from_secs(2)) => {}
+                }
+                if !manager.state.lock().await.battery_info.is_empty() {
+                    return;
+                }
+                info!("No battery reading yet, asking again ({}/5)", attempt);
+                if !manager.wait_for_reply(Duration::ZERO).await {
+                    let _ = manager.send_handshake().await;
+                }
+                request_updates(&manager).await;
+            }
+        });
 
         info!("sending some packet");
         if let Err(e) = aacp_manager.send_some_packet().await {
@@ -123,14 +143,32 @@ impl AirPodsDevice {
             local_mac.clone(),
         )));
         let mc_clone = media_controller.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        aacp_manager.set_event_channel(tx).await;
         if let Some(handle) = &tray_handle {
             handle
                 .update(|tray: &mut MyTray| tray.command_tx = Some(command_tx.clone()))
                 .await;
+
+            // Do not leave old readings up after the AirPods have gone.
+            let handle = handle.clone();
+            let manager = aacp_manager.clone();
+            let ours = command_tx.downgrade();
+            tokio::spawn(async move {
+                manager.closed().await;
+                handle
+                    .update(|tray: &mut MyTray| {
+                        // Skip if a newer connection has taken over the tray.
+                        let current = match (&tray.command_tx, ours.upgrade()) {
+                            (Some(tx), Some(ours)) => tx.same_channel(&ours),
+                            _ => false,
+                        };
+                        if current {
+                            tray.clear_device();
+                        }
+                    })
+                    .await;
+            });
         }
 
         let aacp_manager_clone = aacp_manager.clone();

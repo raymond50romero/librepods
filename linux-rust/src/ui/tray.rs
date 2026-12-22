@@ -26,6 +26,24 @@ pub struct MyTray {
     pub ui_tx: Option<UnboundedSender<BluetoothUIMessage>>,
 }
 
+impl MyTray {
+    /// Forgets everything known about the connected device.
+    pub fn clear_device(&mut self) {
+        self.connected = false;
+        self.battery_headphone = None;
+        self.battery_headphone_status = None;
+        self.battery_l = None;
+        self.battery_l_status = None;
+        self.battery_r = None;
+        self.battery_r_status = None;
+        self.battery_c = None;
+        self.battery_c_status = None;
+        self.listening_mode = None;
+        self.conversation_detect_enabled = None;
+        self.command_tx = None;
+    }
+}
+
 impl ksni::Tray for MyTray {
     fn id(&self) -> String {
         env!("CARGO_PKG_NAME").into()

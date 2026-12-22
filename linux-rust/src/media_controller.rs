@@ -1,34 +1,32 @@
 use crate::bluetooth::aacp::AACPManager;
 use crate::bluetooth::aacp::EarDetectionStatus;
-use dbus::arg::RefArg;
+use dbus::arg::{RefArg, Variant};
 use dbus::blocking::Connection;
 use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
+use dbus::message::MatchRule;
 use libpulse_binding::callbacks::ListResult;
 use libpulse_binding::context::introspect::SinkInfo;
 use libpulse_binding::context::{Context, FlagSet as ContextFlagSet};
 use libpulse_binding::def::Retval;
-use libpulse_binding::mainloop::standard::Mainloop;
-use libpulse_binding::operation::State as OperationState;
+use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
+use libpulse_binding::operation::{Operation, State as OperationState};
 use libpulse_binding::proplist::Proplist;
 use libpulse_binding::volume::{ChannelVolumes, Volume};
 use log::{debug, error, info, warn};
 use std::cell::RefCell;
-use std::process::Command;
+use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::sync::Mutex;
-
-#[derive(Clone, Debug)]
-struct OwnedCardProfileInfo {
-    name: Option<String>,
-}
+use tokio::sync::{Mutex, watch};
 
 #[derive(Clone, Debug)]
 struct OwnedCardInfo {
     index: u32,
     proplist: Proplist,
-    profiles: Vec<OwnedCardProfileInfo>,
+    profiles: Vec<String>,
+    active_profile: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,8 +41,6 @@ struct MediaControllerState {
     local_mac: String,
     is_playing: bool,
     paused_by_app_services: Vec<String>,
-    device_index: Option<u32>,
-    cached_a2dp_profile: String,
     old_in_ear_data: Vec<bool>,
     user_played_the_media: bool,
     i_paused_the_media: bool,
@@ -62,8 +58,6 @@ impl MediaControllerState {
             local_mac: String::new(),
             is_playing: false,
             paused_by_app_services: Vec::new(),
-            device_index: None,
-            cached_a2dp_profile: String::new(),
             old_in_ear_data: vec![false, false],
             user_played_the_media: false,
             i_paused_the_media: false,
@@ -123,70 +117,73 @@ impl MediaController {
             Vec<u8>,
         )>,
     ) {
-        info!("Starting playback listener loop");
+        info!("Starting playback listener");
+        let mut playback = playback_watch();
+        // Media that was already playing is the baseline, not a new start.
+        let mut was_playing = *playback.borrow_and_update();
+        self.state.lock().await.is_playing = was_playing;
+
         loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-
-            let is_playing = tokio::task::spawn_blocking(|| Self::check_if_playing())
-                .await
-                .unwrap_or(false);
-
-            let mut state = self.state.lock().await;
-            let was_playing = state.is_playing;
-            state.is_playing = is_playing;
-            let local_mac = state.local_mac.clone();
-            drop(state);
-
-            if !was_playing && is_playing {
-                let aacp_state = aacp_manager.state.lock().await;
-                if !aacp_state
-                    .ear_detection_status
-                    .contains(&EarDetectionStatus::InEar)
-                {
-                    info!("Media playback started but buds not in ear, skipping takeover");
-                    continue;
-                }
-                info!("Media playback started, taking ownership and activating a2dp");
-                let _ = control_tx.send((
-                    crate::bluetooth::aacp::ControlCommandIdentifiers::OwnsConnection,
-                    vec![0x01],
-                ));
-                self.activate_a2dp_profile().await;
-
-                info!("already connected locally, hijacking connection by asking AirPods");
-
-                let connected_devices = aacp_state.connected_devices.clone();
-                for device in connected_devices {
-                    if device.mac != local_mac {
-                        if let Err(e) = aacp_manager
-                            .send_media_information(&local_mac, &device.mac, true)
-                            .await
-                        {
-                            error!("Failed to send media information to {}: {}", device.mac, e);
-                        }
-                        if let Err(e) = aacp_manager.send_smart_routing_show_ui(&device.mac).await {
-                            error!(
-                                "Failed to send smart routing show ui to {}: {}",
-                                device.mac, e
-                            );
-                        }
-                        if let Err(e) = aacp_manager.send_hijack_request(&device.mac).await {
-                            error!("Failed to send hijack request to {}: {}", device.mac, e);
-                        }
-                    }
-                }
-
-                debug!("completed playback takeover process");
+            tokio::select! {
+                _ = aacp_manager.closed() => break,
+                changed = playback.changed() => if changed.is_err() { break },
             }
+            let is_playing = *playback.borrow_and_update();
+            let local_mac = {
+                let mut state = self.state.lock().await;
+                state.is_playing = is_playing;
+                state.local_mac.clone()
+            };
+            let started = is_playing && !was_playing;
+            was_playing = is_playing;
+            if !started {
+                continue;
+            }
+
+            // Copy what is needed and release the lock: the send_* calls below take it too.
+            let (in_ear, connected_devices) = {
+                let state = aacp_manager.state.lock().await;
+                (
+                    state
+                        .ear_detection_status
+                        .contains(&EarDetectionStatus::InEar),
+                    state.connected_devices.clone(),
+                )
+            };
+            if !in_ear {
+                info!("Media playback started but buds not in ear, skipping takeover");
+                continue;
+            }
+            info!("Media playback started, taking ownership and activating a2dp");
+            let _ = control_tx.send((
+                crate::bluetooth::aacp::ControlCommandIdentifiers::OwnsConnection,
+                vec![0x01],
+            ));
+            self.activate_a2dp_profile().await;
+
+            for device in connected_devices.iter().filter(|d| d.mac != local_mac) {
+                info!("Asking {} to hand over the AirPods", device.mac);
+                if let Err(e) = aacp_manager
+                    .send_media_information(&local_mac, &device.mac, true)
+                    .await
+                {
+                    error!("Failed to send media information to {}: {}", device.mac, e);
+                }
+                if let Err(e) = aacp_manager.send_smart_routing_show_ui(&device.mac).await {
+                    error!("Failed to send smart routing show ui to {}: {}", device.mac, e);
+                }
+                if let Err(e) = aacp_manager.send_hijack_request(&device.mac).await {
+                    error!("Failed to send hijack request to {}: {}", device.mac, e);
+                }
+            }
+            debug!("completed playback takeover process");
         }
+        self.state.lock().await.playback_listener_running = false;
+        info!("Playback listener stopped");
     }
 
-    fn check_if_playing() -> bool {
-        let conn = match Connection::new_session() {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        Self::list_mpris_services(&conn).iter().any(|service| {
+    fn check_if_playing(conn: &Connection) -> bool {
+        Self::list_mpris_services(conn).iter().any(|service| {
             let proxy = conn.with_proxy(service, "/org/mpris/MediaPlayer2", Duration::from_secs(5));
             proxy
                 .get::<String>("org.mpris.MediaPlayer2.Player", "PlaybackStatus")
@@ -303,73 +300,48 @@ impl MediaController {
 
     pub async fn activate_a2dp_profile(&self) {
         debug!("Entering activate_a2dp_profile");
-        let state = self.state.lock().await;
-
-        if state.connected_device_mac.is_empty() {
+        let mac = self.state.lock().await.connected_device_mac.clone();
+        if mac.is_empty() {
             warn!("Connected device MAC is empty, cannot activate A2DP profile");
             return;
         }
 
-        let device_index = state.device_index;
-        let mac = state.connected_device_mac.clone();
-        drop(state);
-
-        let mut current_device_index = device_index;
-
-        if current_device_index.is_none() {
-            warn!("Device index not found, trying to get it.");
-            current_device_index = self.get_audio_device_index(&mac).await;
-            if let Some(idx) = current_device_index {
-                self.state.lock().await.device_index = Some(idx);
-            } else {
-                warn!("Could not get device index. Cannot activate A2DP profile.");
+        let Some(mut card) = wait_for_card(&mac).await else {
+            warn!("No audio card for {}, cannot activate A2DP profile", mac);
+            return;
+        };
+        if preferred_a2dp_profile(&card.profiles).is_none() {
+            warn!("A2DP profile not available, attempting to restart WirePlumber");
+            if !self.restart_wire_plumber().await {
                 return;
             }
-        }
-
-        if !self.is_a2dp_profile_available().await {
-            warn!("A2DP profile not available, attempting to restart WirePlumber");
-            if self.restart_wire_plumber().await {
-                let mut state = self.state.lock().await;
-                state.device_index = self
-                    .get_audio_device_index(&state.connected_device_mac)
-                    .await;
-                debug!(
-                    "Updated device_index after WirePlumber restart: {:?}",
-                    state.device_index
-                );
-                if !self.is_a2dp_profile_available().await {
-                    error!("A2DP profile still not available after WirePlumber restart");
+            // The card gets a new index after the restart.
+            match wait_for_card(&mac).await {
+                Some(c) => card = c,
+                None => {
+                    error!("Audio card did not come back after WirePlumber restart");
                     return;
                 }
-            } else {
-                error!("Could not restart WirePlumber, A2DP profile unavailable");
-                return;
             }
         }
-
-        let preferred_profile = self.get_preferred_a2dp_profile().await;
-        if preferred_profile.is_empty() {
+        let Some(profile) = preferred_a2dp_profile(&card.profiles) else {
             error!("No suitable A2DP profile found");
+            return;
+        };
+        if card.active_profile.as_deref() == Some(profile) {
+            debug!("A2DP profile {} is already active", profile);
             return;
         }
 
-        let device_index = self.state.lock().await.device_index;
-        if let Some(idx) = device_index {
-            info!("Activating A2DP profile for AirPods: {}", preferred_profile);
-            let profile_name = preferred_profile.clone();
-            let success =
-                tokio::task::spawn_blocking(move || set_card_profile_sync(idx, &profile_name))
-                    .await
-                    .unwrap_or(false);
-
-            if success {
-                info!("Successfully activated A2DP profile: {}", preferred_profile);
-            } else {
-                warn!("Failed to activate A2DP profile: {}", preferred_profile);
-            }
+        info!("Activating A2DP profile for AirPods: {}", profile);
+        let index = card.index;
+        if tokio::task::spawn_blocking(move || set_card_profile_sync(index, profile))
+            .await
+            .unwrap_or(false)
+        {
+            info!("Successfully activated A2DP profile: {}", profile);
         } else {
-            error!("Device index not available for activating profile.");
+            warn!("Failed to activate A2DP profile: {}", profile);
         }
     }
 
@@ -522,83 +494,12 @@ impl MediaController {
         self.mpris_command("Previous").await;
     }
 
-    async fn is_a2dp_profile_available(&self) -> bool {
-        let index = match self.state.lock().await.device_index {
-            Some(i) => i,
-            None => {
-                debug!("Device index is None, returning false");
-                return false;
-            }
-        };
-
-        tokio::task::spawn_blocking(move || {
-            let available = get_card_info_list_sync()
-                .iter()
-                .find(|c| c.index == index)
-                .map(|card| {
-                    card.profiles
-                        .iter()
-                        .any(|p| p.name.as_ref().is_some_and(|n| n.starts_with("a2dp-sink")))
-                })
-                .unwrap_or(false);
-            debug!("A2DP profile available: {}", available);
-            available
-        })
-            .await
-            .unwrap_or(false)
-    }
-
-    async fn get_preferred_a2dp_profile(&self) -> String {
-        let state = self.state.lock().await;
-        let device_index = state.device_index;
-        let cached_profile = state.cached_a2dp_profile.clone();
-        drop(state);
-
-        let index = match device_index {
-            Some(i) => i,
-            None => return String::new(),
-        };
-
-        if !cached_profile.is_empty() && self.is_profile_available(index, &cached_profile).await {
-            debug!("Using cached A2DP profile: {}", cached_profile);
-            return cached_profile;
-        }
-
-        for profile in ["a2dp-sink-sbc_xq", "a2dp-sink-sbc", "a2dp-sink"] {
-            if self.is_profile_available(index, profile).await {
-                info!("Selected best available A2DP profile: {}", profile);
-                self.state.lock().await.cached_a2dp_profile = profile.to_string();
-                return profile.to_string();
-            }
-        }
-        debug!("No suitable profile found");
-        String::new()
-    }
-
-    async fn is_profile_available(&self, card_index: u32, profile: &str) -> bool {
-        let profile_name = profile.to_string();
-        tokio::task::spawn_blocking(move || {
-            let available = get_card_info_list_sync()
-                .iter()
-                .find(|c| c.index == card_index)
-                .map(|card| {
-                    card.profiles
-                        .iter()
-                        .any(|p| p.name.as_ref() == Some(&profile_name))
-                })
-                .unwrap_or(false);
-            debug!("Profile {} available: {}", profile_name, available);
-            available
-        })
-            .await
-            .unwrap_or(false)
-    }
-
     async fn restart_wire_plumber(&self) -> bool {
         info!("Restarting WirePlumber to rediscover A2DP profiles");
-        let result = Command::new("systemctl")
+        let result = tokio::process::Command::new("systemctl")
             .args(["--user", "restart", "wireplumber"])
-            .output();
+            .output()
+            .await;
 
         match result {
             Ok(output) if output.status.success() => {
@@ -613,60 +514,20 @@ impl MediaController {
         }
     }
 
-    async fn get_audio_device_index(&self, mac: &str) -> Option<u32> {
-        if mac.is_empty() {
-            return None;
-        }
-        let mac_clone = mac.to_string();
-
-        tokio::task::spawn_blocking(move || {
-            for card in get_card_info_list_sync() {
-                if let Some(device_string) = card.proplist.get_str("device.string")
-                    && device_string.contains(&mac_clone)
-                {
-                    info!("Found audio device index for MAC {}: {}", mac_clone, card.index);
-                    return Some(card.index);
-                }
-            }
-            error!("No matching Bluetooth card found for MAC address: {}", mac_clone);
-            None
-        })
-            .await
-            .unwrap_or(None)
-    }
-
     pub async fn deactivate_a2dp_profile(&self) {
         debug!("Entering deactivate_a2dp_profile");
-        let mut state = self.state.lock().await;
-
-        if state.device_index.is_none() {
-            state.device_index = self
-                .get_audio_device_index(&state.connected_device_mac)
-                .await;
-        }
-
-        if state.connected_device_mac.is_empty() || state.device_index.is_none() {
-            warn!("Connected device MAC or index is empty, cannot deactivate A2DP profile");
+        let mac = self.state.lock().await.connected_device_mac.clone();
+        let Some(card) = find_card(&mac).await else {
+            debug!("No audio card for {}, nothing to deactivate", mac);
             return;
-        }
-        let device_index = state.device_index.unwrap();
-        drop(state);
+        };
 
         info!("Deactivating A2DP profile for AirPods by setting to off");
-
-        let success = tokio::task::spawn_blocking(move || {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                set_card_profile_sync(device_index, "off")
-            }))
-                .unwrap_or_else(|e| {
-                    warn!("Panic in set_card_profile_sync: {:?}", e);
-                    false
-                })
-        })
+        let index = card.index;
+        if tokio::task::spawn_blocking(move || set_card_profile_sync(index, "off"))
             .await
-            .unwrap_or(false);
-
-        if success {
+            .unwrap_or(false)
+        {
             info!("Successfully deactivated A2DP profile");
         } else {
             warn!("Failed to deactivate A2DP profile");
@@ -675,6 +536,9 @@ impl MediaController {
 
     pub async fn handle_conversational_awareness(&self, status: u8) {
         debug!("Entering handle_conversational_awareness with status: {}", status);
+        if !matches!(status, 1..=4 | 6 | 7) {
+            return; // nothing to do, so do not query the sound server
+        }
 
         let mac = self.state.lock().await.connected_device_mac.clone();
         if mac.is_empty() {
@@ -883,22 +747,125 @@ impl MediaController {
     }
 }
 
+// --- Playback watching ---
+
+/// Whether any media player is playing. One thread serves the whole app; it sleeps
+/// until D-Bus reports a change instead of polling.
+fn playback_watch() -> watch::Receiver<bool> {
+    static PLAYBACK: OnceLock<watch::Receiver<bool>> = OnceLock::new();
+    PLAYBACK
+        .get_or_init(|| {
+            let (tx, rx) = watch::channel(false);
+            std::thread::spawn(move || {
+                loop {
+                    if let Err(e) = watch_playback(&tx) {
+                        warn!("Watching media players failed, retrying: {}", e);
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            });
+            rx
+        })
+        .clone()
+}
+
+fn watch_playback(tx: &watch::Sender<bool>) -> Result<(), dbus::Error> {
+    let conn = Connection::new_session()?;
+    let changed = Arc::new(AtomicBool::new(true)); // read the state once at the start
+
+    let flag = changed.clone();
+    let rule = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged")
+        .with_path("/org/mpris/MediaPlayer2");
+    conn.add_match(rule, move |_: (), _, msg| {
+        if let Ok((_, props)) = msg.read2::<String, HashMap<String, Variant<Box<dyn RefArg>>>>()
+            && props.contains_key("PlaybackStatus")
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+        true
+    })?;
+
+    let flag = changed.clone();
+    let rule = MatchRule::new_signal("org.freedesktop.DBus", "NameOwnerChanged");
+    conn.add_match(rule, move |(name,): (String,), _, _| {
+        if name.starts_with("org.mpris.MediaPlayer2.") {
+            flag.store(true, Ordering::Relaxed);
+        }
+        true
+    })?;
+
+    loop {
+        // Signals can also arrive while the players are being asked.
+        while changed.swap(false, Ordering::Relaxed) {
+            let playing = MediaController::check_if_playing(&conn);
+            tx.send_if_modified(|p| std::mem::replace(p, playing) != playing);
+        }
+        conn.process(Duration::from_secs(3600))?;
+    }
+}
+
 // --- PulseAudio helpers ---
+
+/// Best A2DP profile a card offers, in order of preference.
+fn preferred_a2dp_profile(profiles: &[String]) -> Option<&'static str> {
+    ["a2dp-sink-sbc_xq", "a2dp-sink-sbc", "a2dp-sink"]
+        .into_iter()
+        .find(|wanted| profiles.iter().any(|p| p == wanted))
+}
+
+async fn find_card(mac: &str) -> Option<OwnedCardInfo> {
+    if mac.is_empty() {
+        return None;
+    }
+    let mac = mac.to_string();
+    tokio::task::spawn_blocking(move || {
+        get_card_info_list_sync().into_iter().find(|card| {
+            card.proplist
+                .get_str("device.string")
+                .is_some_and(|s| s.contains(&mac))
+        })
+    })
+    .await
+    .unwrap_or(None)
+}
+
+/// The sound server creates the card a few seconds after Bluetooth connects.
+async fn wait_for_card(mac: &str) -> Option<OwnedCardInfo> {
+    for _ in 0..12 {
+        if let Some(card) = find_card(mac).await {
+            return Some(card);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    None
+}
 
 fn pulse_connect() -> Option<(Mainloop, Context)> {
     let mut mainloop = Mainloop::new()?;
     let mut context = Context::new(&mainloop, "LibrePods")?;
     context.connect(None, ContextFlagSet::NOAUTOSPAWN, None).ok()?;
     loop {
-        mainloop.iterate(false);
         match context.get_state() {
             libpulse_binding::context::State::Ready => break,
             libpulse_binding::context::State::Failed
             | libpulse_binding::context::State::Terminated => return None,
             _ => {}
         }
+        if !matches!(mainloop.iterate(true), IterateResult::Success(_)) {
+            return None;
+        }
     }
     Some((mainloop, context))
+}
+
+/// Sleeps until the operation is finished. False if the connection broke.
+fn wait_for<T: ?Sized>(mainloop: &mut Mainloop, op: &Operation<T>) -> bool {
+    while op.get_state() == OperationState::Running {
+        if !matches!(mainloop.iterate(true), IterateResult::Success(_)) {
+            return false;
+        }
+    }
+    op.get_state() == OperationState::Done
 }
 
 fn get_card_info_list_sync() -> Vec<OwnedCardInfo> {
@@ -916,22 +883,22 @@ fn get_card_info_list_sync() -> Vec<OwnedCardInfo> {
                 let profiles = item
                     .profiles
                     .iter()
-                    .map(|p| OwnedCardProfileInfo {
-                        name: p.name.as_ref().map(|n| n.to_string()),
-                    })
+                    .filter_map(|p| p.name.as_ref().map(|n| n.to_string()))
                     .collect();
                 cards.borrow_mut().push(OwnedCardInfo {
                     index: item.index,
                     proplist: item.proplist.clone(),
                     profiles,
+                    active_profile: item
+                        .active_profile
+                        .as_ref()
+                        .and_then(|p| p.name.as_ref().map(|n| n.to_string())),
                 });
             }
         }
     });
 
-    while op.get_state() == OperationState::Running {
-        mainloop.iterate(false);
-    }
+    wait_for(&mut mainloop, &op);
     mainloop.quit(Retval(0));
     Rc::try_unwrap(cards).unwrap().into_inner()
 }
@@ -952,9 +919,7 @@ fn get_sink_volume_percent_by_name_sync(sink_name: &str) -> Option<u32> {
             }
         }
     });
-    while op.get_state() == OperationState::Running {
-        mainloop.iterate(false);
-    }
+    wait_for(&mut mainloop, &op);
     mainloop.quit(Retval(0));
 
     let borrowed = sink_info.borrow();
@@ -974,12 +939,19 @@ fn set_card_profile_sync(card_index: u32, profile_name: &str) -> bool {
         None => return false,
     };
     let mut introspector = context.introspect();
-    let op = introspector.set_card_profile_by_index(card_index, profile_name, None);
-    while op.get_state() == OperationState::Running {
-        mainloop.iterate(false);
-    }
+    let ok = Rc::new(RefCell::new(false));
+    let op = introspector.set_card_profile_by_index(
+        card_index,
+        profile_name,
+        Some(Box::new({
+            let ok = ok.clone();
+            move |success| *ok.borrow_mut() = success
+        })),
+    );
+    wait_for(&mut mainloop, &op);
     mainloop.quit(Retval(0));
-    true
+    let ok = *ok.borrow();
+    ok
 }
 
 pub fn transition_sink_volume(sink_name: &str, target_volume: u32) -> bool {
@@ -1001,9 +973,7 @@ pub fn transition_sink_volume(sink_name: &str, target_volume: u32) -> bool {
             }
         }
     });
-    while op.get_state() == OperationState::Running {
-        mainloop.iterate(false);
-    }
+    wait_for(&mut mainloop, &op);
 
     if let Some(info) = sink_info.borrow().as_ref() {
         let channels = info.volume.len();
@@ -1013,9 +983,7 @@ pub fn transition_sink_volume(sink_name: &str, target_volume: u32) -> bool {
         new_volumes.set(channels, Volume(raw));
 
         let op = introspector.set_sink_volume_by_name(sink_name, &new_volumes, None);
-        while op.get_state() == OperationState::Running {
-            mainloop.iterate(false);
-        }
+        wait_for(&mut mainloop, &op);
         mainloop.quit(Retval(0));
         true
     } else {
@@ -1046,9 +1014,7 @@ async fn get_sink_name_by_mac(mac: &str) -> Option<String> {
                 }
             }
         });
-        while op.get_state() == OperationState::Running {
-            mainloop.iterate(false);
-        }
+        wait_for(&mut mainloop, &op);
         mainloop.quit(Retval(0));
 
         for sink in sink_list.borrow().iter() {
@@ -1079,4 +1045,72 @@ async fn get_sink_name_by_mac(mac: &str) -> Option<String> {
     })
         .await
         .unwrap_or(None)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_sbc_xq_and_never_picks_headset_profiles() {
+        let p = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            preferred_a2dp_profile(&p(&["off", "a2dp-sink", "a2dp-sink-sbc_xq"])),
+            Some("a2dp-sink-sbc_xq")
+        );
+        assert_eq!(preferred_a2dp_profile(&p(&["off", "a2dp-sink"])), Some("a2dp-sink"));
+        assert_eq!(preferred_a2dp_profile(&p(&["off", "headset-head-unit"])), None);
+    }
+
+    // Needs its own bus: dbus-run-session -- cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn playback_watch_follows_players() {
+        let rx = playback_watch();
+        let until = |want: bool| {
+            for _ in 0..100 {
+                if *rx.borrow() == want {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        let player = Connection::new_session().unwrap();
+        let status = Arc::new(std::sync::Mutex::new("Paused"));
+        let answer = status.clone();
+        dbus::channel::MatchingReceiver::start_receive(
+            &player,
+            MatchRule::new_method_call(),
+            Box::new(move |msg, conn| {
+                let reply = msg.method_return().append1(Variant(*answer.lock().unwrap()));
+                let _ = dbus::channel::Sender::send(conn, reply);
+                true
+            }),
+        );
+        player.request_name("org.mpris.MediaPlayer2.test", false, true, false).unwrap();
+        let set = |value: &'static str| {
+            *status.lock().unwrap() = value;
+            let mut props: HashMap<&str, Variant<&str>> = HashMap::new();
+            props.insert("PlaybackStatus", Variant(value));
+            let msg = dbus::Message::new_signal(
+                "/org/mpris/MediaPlayer2",
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+            )
+            .unwrap()
+            .append3("org.mpris.MediaPlayer2.Player", props, Vec::<String>::new());
+            dbus::channel::Sender::send(&player, msg).unwrap();
+            for _ in 0..10 {
+                player.process(Duration::from_millis(20)).unwrap();
+            }
+        };
+        set("Playing");
+        assert!(until(true));
+        set("Paused");
+        assert!(until(false));
+        set("Playing");
+        assert!(until(true));
+        drop(player); // closing the player counts as stopping
+        assert!(until(false));
+    }
 }

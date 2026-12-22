@@ -76,6 +76,10 @@ fn main() -> iced::Result {
         };
     }
     env_logger::init();
+    // The app mostly waits, so it does not need one worker per CPU core.
+    if env::var("TOKIO_WORKER_THREADS").is_err() {
+        unsafe { env::set_var("TOKIO_WORKER_THREADS", "2") };
+    }
 
     let (ui_tx, ui_rx) = unbounded_channel::<BluetoothUIMessage>();
 
@@ -331,6 +335,6 @@ async fn async_main(
 
     info!("Listening for Bluetooth connections via D-Bus...");
     loop {
-        conn.process(std::time::Duration::from_millis(1000))?;
+        conn.process(std::time::Duration::from_secs(3600))?;
     }
 }
